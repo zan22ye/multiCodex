@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import re
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+AGENTS = ("coordinator", "implementer", "reviewer")
+TASK_STATES = ("backlog", "in_progress", "review", "done", "blocked")
+MESSAGE_TYPES = (
+    "assignment",
+    "status",
+    "review_request",
+    "review_result",
+    "question",
+    "answer",
+    "notice",
+)
+
+
+def root_dir():
+    return Path(os.environ.get("MULTI_AGENT_ROOT", Path(__file__).resolve().parents[1]))
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().replace(microsecond=0).isoformat()
+
+
+def ensure_mailbox_dirs(root):
+    for agent in AGENTS:
+        for box in ("inbox", "outbox", "archive"):
+            (root / "mailboxes" / agent / box).mkdir(parents=True, exist_ok=True)
+
+
+def parse_front_matter(text):
+    if not text.startswith("---\n"):
+        return {}, text
+    end = text.find("\n---\n", 4)
+    if end == -1:
+        return {}, text
+    raw = text[4:end]
+    body = text[end + 5:]
+    data = {}
+    for line in raw.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            data[key.strip()] = value.strip()
+    return data, body
+
+
+def render_front_matter(data, body):
+    lines = ["---"]
+    for key, value in data.items():
+        lines.append(f"{key}: {value}")
+    lines.append("---")
+    lines.append("")
+    return "\n".join(lines) + body.rstrip() + "\n"
+
+
+def validate_agent(agent):
+    if agent not in AGENTS:
+        print(f"Unknown agent: {agent}. Valid agents: {', '.join(AGENTS)}", file=sys.stderr)
+        return False
+    return True
+
+
+def task_exists(root, task_id):
+    for state in TASK_STATES:
+        if (root / "tasks" / state / f"{task_id}.md").exists():
+            return True
+    return False
+
+
+def all_message_files(root):
+    for agent in AGENTS:
+        for box in ("inbox", "outbox", "archive"):
+            box_dir = root / "mailboxes" / agent / box
+            if box_dir.exists():
+                for path in sorted(box_dir.glob("msg-*.md")):
+                    yield path
+
+
+def next_message_id(root, sender, recipient):
+    highest = 0
+    for path in all_message_files(root):
+        match = re.match(r"msg-(\d{3})-", path.name)
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return f"msg-{highest + 1:03d}-{sender}-to-{recipient}"
+
+
+def message_path(root, agent, box, message_id):
+    return root / "mailboxes" / agent / box / f"{message_id}.md"
+
+
+def command_send(args):
+    root = root_dir()
+    ensure_mailbox_dirs(root)
+    if not validate_agent(args.sender) or not validate_agent(args.recipient):
+        return 1
+    if args.type not in MESSAGE_TYPES:
+        print(
+            f"Invalid message type: {args.type}. Valid types: {', '.join(MESSAGE_TYPES)}",
+            file=sys.stderr,
+        )
+        return 1
+    if args.task and not task_exists(root, args.task):
+        searched = ", ".join(f"tasks/{state}" for state in TASK_STATES)
+        print(f"Task not found: {args.task}. Searched: {searched}", file=sys.stderr)
+        return 1
+    message_id = next_message_id(root, args.sender, args.recipient)
+    data = {
+        "id": message_id,
+        "from": args.sender,
+        "to": args.recipient,
+        "task_id": args.task or "null",
+        "type": args.type,
+        "created_at": now_iso(),
+    }
+    text = render_front_matter(data, args.body)
+    inbox = message_path(root, args.recipient, "inbox", message_id)
+    outbox = message_path(root, args.sender, "outbox", message_id)
+    if inbox.exists() or outbox.exists():
+        print(f"Message file already exists: {message_id}", file=sys.stderr)
+        return 1
+    inbox.write_text(text)
+    shutil.copyfile(inbox, outbox)
+    print(f"Sent {message_id} from {args.sender} to {args.recipient}")
+    return 0
+
+
+def command_list(args):
+    root = root_dir()
+    ensure_mailbox_dirs(root)
+    if not validate_agent(args.agent):
+        return 1
+    inbox = root / "mailboxes" / args.agent / "inbox"
+    files = sorted(inbox.glob("msg-*.md"))
+    if not files:
+        print(f"No inbox messages for {args.agent}.")
+        return 0
+    for path in files:
+        data, _ = parse_front_matter(path.read_text())
+        print(f"{data.get('id', path.stem)} | {data.get('type', 'unknown')} | {data.get('task_id', 'null')} | from {data.get('from', 'unknown')}")
+    return 0
+
+
+def command_read(args):
+    root = root_dir()
+    ensure_mailbox_dirs(root)
+    if not validate_agent(args.agent):
+        return 1
+    path = message_path(root, args.agent, "inbox", args.message_id)
+    if not path.exists():
+        available = ", ".join(p.stem for p in sorted((root / "mailboxes" / args.agent / "inbox").glob("msg-*.md")))
+        suffix = f" Available inbox messages: {available}" if available else " Inbox is empty."
+        print(f"Message not found: {args.message_id}.{suffix}", file=sys.stderr)
+        return 1
+    print(path.read_text(), end="")
+    return 0
+
+
+def command_archive(args):
+    root = root_dir()
+    ensure_mailbox_dirs(root)
+    if not validate_agent(args.agent):
+        return 1
+    source = message_path(root, args.agent, "inbox", args.message_id)
+    target = message_path(root, args.agent, "archive", args.message_id)
+    if not source.exists():
+        available = []
+        for box in ("inbox", "archive", "outbox"):
+            box_dir = root / "mailboxes" / args.agent / box
+            available.extend(f"{box}/{p.stem}" for p in sorted(box_dir.glob("msg-*.md")))
+        suffix = f" Available messages: {', '.join(available)}" if available else " No messages exist for this agent."
+        print(f"Message not found: {args.message_id}.{suffix}", file=sys.stderr)
+        return 1
+    if target.exists():
+        print(f"Archive target already exists: {target}", file=sys.stderr)
+        return 1
+    source.rename(target)
+    print(f"Archived {args.message_id} for {args.agent}")
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="scripts/msg")
+    sub = parser.add_subparsers(dest="command", required=True)
+    send = sub.add_parser("send")
+    send.add_argument("sender")
+    send.add_argument("recipient")
+    send.add_argument("--task", default=None)
+    send.add_argument("--type", required=True)
+    send.add_argument("--body", required=True)
+    send.set_defaults(func=command_send)
+    list_cmd = sub.add_parser("list")
+    list_cmd.add_argument("agent")
+    list_cmd.set_defaults(func=command_list)
+    read = sub.add_parser("read")
+    read.add_argument("agent")
+    read.add_argument("message_id")
+    read.set_defaults(func=command_read)
+
+    archive = sub.add_parser("archive")
+    archive.add_argument("agent")
+    archive.add_argument("message_id")
+    archive.set_defaults(func=command_archive)
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
